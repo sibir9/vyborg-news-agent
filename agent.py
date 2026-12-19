@@ -282,7 +282,14 @@ def main():
 
     # Временный отладочный вывод каталога моделей
     caps = mcp_call(vibe_url, vibe_token, "list_capabilities", {}, timeout=60)
-    print("[VIBE capabilities]", mcp_text(caps)[:12000])
+    caps_text = mcp_text(caps)
+    # Печатаем только раздел text, чтобы не обрезалось
+    m = re.search(r'"text"\s*:\s*(\{.*?\})\s*,\s*"(?:video|voice|music|3d)"', caps_text, flags=re.S)
+    if m:
+        print("[VIBE text models]", m.group(1)[:12000])
+    else:
+        # fallback: печатаем весь каталог, но с большим лимитом
+        print("[VIBE capabilities]", caps_text[:50000])
     return
 
     text_model = os.environ.get("VIBE_TEXT_MODEL", "").strip()
