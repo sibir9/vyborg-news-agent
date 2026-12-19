@@ -126,7 +126,7 @@ def get_wall_posts(domain, token):
 
 def clean_text(text):
     # Убираем URL и простую разметку ссылок VK.
-    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"(?:https?://|vk\.ru/)\S+", "", text)
     text = re.sub(r"\[([^|\]]+)\|([^\]]+)\]", r"\2", text)
     return re.sub(r"\s+", " ", text).strip()
 
