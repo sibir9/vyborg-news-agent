@@ -22,7 +22,7 @@ jobs:
       VK_READ_TOKEN: ${{ secrets.VK_READ_TOKEN }}
       VPOSTER_TOKEN: ${{ secrets.VPOSTER_TOKEN }}
       TARGET_GROUP_ID: '223879687'
-      DRY_RUN: 'true'
+      DRY_RUN: 'false'
       TZ: Europe/Moscow
 
     steps:
