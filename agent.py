@@ -21,7 +21,7 @@ SOURCES = [
     "vyborg_group47", "vyborgint", "vbgregion", "vyborg_interesting", "gazeta.vyborg",
 ]
 
-MAX_AGE_HOURS = 4
+MAX_AGE_HOURS = 48
 
 STOP_WORDS = {
     "реклама", "erid", "инн", "промокод", "партнёр", "партнер",
