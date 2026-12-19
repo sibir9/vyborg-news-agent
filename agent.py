@@ -373,7 +373,7 @@ def main():
     print("[VPOSTER upload]", up_text[:1000])
 
     attachments_json = None
-    m_att = re.search(r'"attachments"\s*:\s*(\[.*?\])', up_text, flags=re.S)
+    m_att = re.search(r'"attach(?:e)?ments"\s*:\s*(\[.*?\])', up_text, flags=re.S)
     if m_att:
         attachments_json = json.loads(m_att.group(1))
 
