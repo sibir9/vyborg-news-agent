@@ -271,6 +271,7 @@ def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, po
 # ---------- Основной сценарий ----------
 
 def main():
+    
     vk_token = required_env("VK_READ_TOKEN")
     vposter_token = required_env("VPOSTER_TOKEN")
     vposter_url = os.environ.get("VPOSTER_MCP_URL", "https://vposter.ru/api/mcp")
@@ -278,6 +279,11 @@ def main():
     vibe_url = required_env("SPA_BASE_URL")
     vibe_token = required_env("SPA_ACCESS_TOKEN")
     dry_run = os.environ.get("DRY_RUN", "true").lower() in {"1", "true", "yes"}
+
+    # Временный отладочный вывод каталога моделей
+    caps = mcp_call(vibe_url, vibe_token, "list_capabilities", {}, timeout=60)
+    print("[VIBE capabilities]", mcp_text(caps)[:12000])
+    return
 
     text_model = os.environ.get("VIBE_TEXT_MODEL", "").strip()
     image_model = os.environ.get("VIBE_IMAGE_MODEL", "").strip()
