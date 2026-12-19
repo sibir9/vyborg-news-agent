@@ -46,7 +46,7 @@ STOP_WORDS = {
 }
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/4.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/5.0"
 
 
 def required_env(name):
@@ -89,13 +89,6 @@ def mcp_post(url, token, payload, timeout=60):
     return _parse_mcp_response(resp)
 
 
-def mcp_list_tools(url, token):
-    data = mcp_post(url, token, {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
-    }, timeout=30)
-    return data.get("result", {}).get("tools", [])
-
-
 def mcp_call(url, token, tool_name, arguments, timeout=120):
     data = mcp_post(url, token, {
         "jsonrpc": "2.0",
@@ -109,7 +102,6 @@ def mcp_call(url, token, tool_name, arguments, timeout=120):
 
 
 def mcp_text(result):
-    """Достаёт текстовое содержимое из результата tools/call."""
     if isinstance(result, dict):
         content = result.get("content")
         if isinstance(content, list) and content:
@@ -225,10 +217,46 @@ def next_publish_time(now):
 
 # ---------- Vibe ----------
 
-def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, poll_timeout=300):
-    """Запускает генерацию и ждёт результата. Возвращает dict из get_generation_status."""
+def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024, poll_timeout=180):
+    """Синхронная генерация текста: ответ приходит сразу в generate_content."""
     args = {
-        "type": gen_type,
+        "type": "text",
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "idempotency_key": str(uuid.uuid4()),
+    }
+
+    est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
+        "type": "text", "model": model, "prompt": prompt,
+    }, timeout=60)
+    print(f"[VIBE estimate text] {mcp_text(est)[:500]}")
+
+    gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=120)
+    gen_text = mcp_text(gen)
+    print(f"[VIBE generate_content text] {gen_text[:500]}")
+
+    # Пытаемся распарсить JSON-ответ
+    try:
+        data = json.loads(gen_text)
+        # Ищем текст в разных возможных полях
+        for key in ("text", "content", "result", "output"):
+            if isinstance(data.get(key), str):
+                return data[key]
+        # Если вложено в data
+        if isinstance(data.get("data"), dict):
+            for key in ("text", "content", "result", "output"):
+                if isinstance(data["data"].get(key), str):
+                    return data["data"][key]
+        return gen_text
+    except json.JSONDecodeError:
+        return gen_text
+
+
+def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
+    """Асинхронная генерация картинки: generate_content → get_generation_status → display_url."""
+    args = {
+        "type": "image",
         "model": model,
         "prompt": prompt,
         "idempotency_key": str(uuid.uuid4()),
@@ -237,15 +265,14 @@ def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, po
         args["params"] = params
 
     est = mcp_call(vibe_url, vibe_token, "estimate_generation", {
-        "type": gen_type, "model": model, "prompt": prompt, "params": params or {},
+        "type": "image", "model": model, "prompt": prompt, "params": params or {},
     }, timeout=60)
-    print(f"[VIBE estimate {gen_type}] {mcp_text(est)[:500]}")
+    print(f"[VIBE estimate image] {mcp_text(est)[:500]}")
 
     gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=60)
     gen_text = mcp_text(gen)
-    print(f"[VIBE generate_content {gen_type}] {gen_text[:500]}")
+    print(f"[VIBE generate_content image] {gen_text[:500]}")
 
-    # Достаём generation_id из ответа
     gen_id = None
     m = re.search(r'"generation_id"\s*:\s*(\d+)', gen_text)
     if m:
@@ -255,7 +282,7 @@ def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, po
         if m:
             gen_id = int(m.group(1))
     if not gen_id:
-        raise RuntimeError(f"Не удалось найти generation_id в ответе: {gen_text[:500]}")
+        raise RuntimeError(f"Не удалось найти generation_id: {gen_text[:500]}")
 
     deadline = time.time() + poll_timeout
     while time.time() < deadline:
@@ -263,7 +290,7 @@ def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, po
         status_text = mcp_text(status)
         print(f"[VIBE status {gen_id}] {status_text[:400]}")
         if '"status"' in status_text and '"processing"' not in status_text and '"queued"' not in status_text:
-            return json.loads(status_text) if status_text.lstrip().startswith("{") else {"raw": status_text}
+            return status_text
         time.sleep(12)
     raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
 
@@ -271,7 +298,6 @@ def vibe_generate(vibe_url, vibe_token, gen_type, model, prompt, params=None, po
 # ---------- Основной сценарий ----------
 
 def main():
-    
     vk_token = required_env("VK_READ_TOKEN")
     vposter_token = required_env("VPOSTER_TOKEN")
     vposter_url = os.environ.get("VPOSTER_MCP_URL", "https://vposter.ru/api/mcp")
@@ -280,19 +306,8 @@ def main():
     vibe_token = required_env("SPA_ACCESS_TOKEN")
     dry_run = os.environ.get("DRY_RUN", "true").lower() in {"1", "true", "yes"}
 
-    # Временный отладочный вывод каталога моделей
-    caps = mcp_call(vibe_url, vibe_token, "list_capabilities", {}, timeout=60)
-    caps_text = mcp_text(caps)
-    try:
-        caps_json = json.loads(caps_text)
-        text_models = caps_json.get("models", {}).get("text", {})
-        print("[VIBE text models]", json.dumps(text_models, ensure_ascii=False)[:12000])
-    except Exception:
-        print("[VIBE capabilities]", caps_text[:50000])
-    return
-
-    text_model = os.environ.get("VIBE_TEXT_MODEL", "").strip()
-    image_model = os.environ.get("VIBE_IMAGE_MODEL", "").strip()
+    text_model = os.environ.get("VIBE_TEXT_MODEL", "39e/aliceai-llm").strip()
+    image_model = os.environ.get("VIBE_IMAGE_MODEL", "seedream-5-pro").strip()
 
     state = load_state()
     known_keys = set(state["seen"])
@@ -305,12 +320,6 @@ def main():
 
     print(f"Найдено постов-кандидатов: {len(posts)}")
 
-    if not text_model or not image_model:
-        print("WARN: не заданы VIBE_TEXT_MODEL / VIBE_IMAGE_MODEL — нужен один запуск с list_capabilities.")
-        caps = mcp_call(vibe_url, vibe_token, "list_capabilities", {}, timeout=60)
-        print("[VIBE capabilities]", mcp_text(caps)[:3000])
-        return
-
     # 1) Выбор и переписывание текста
     numbered = "\n\n".join(f"[{i}] {p['text'][:600]}" for i, p in enumerate(posts))
     prompt = (
@@ -322,8 +331,8 @@ def main():
         "Верни строго JSON без markdown: "
         '{"selected_index": <int>, "rewritten_text": "<текст>", "image_prompt": "<prompt>"}'
     )
-    text_res = vibe_generate(vibe_url, vibe_token, "text", text_model, prompt, poll_timeout=180)
-    text_raw = json.dumps(text_res, ensure_ascii=False)
+    text_raw = vibe_generate_text(vibe_url, vibe_token, text_model, prompt, max_tokens=1024)
+
     m = re.search(r"\{.*\}", text_raw, flags=re.S)
     if not m:
         raise RuntimeError("Не удалось найти JSON в ответе LLM: " + text_raw[:500])
@@ -343,8 +352,11 @@ def main():
         return
 
     # 2) Генерация картинки
-    img_res = vibe_generate(vibe_url, vibe_token, "image", image_model, image_prompt, poll_timeout=300)
-    img_raw = json.dumps(img_res, ensure_ascii=False)
+    img_raw = vibe_generate_image(
+        vibe_url, vibe_token, image_model, image_prompt,
+        params={"quality": "basic", "aspect_ratio": "16:9", "output_format": "png"},
+        poll_timeout=300,
+    )
     m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
     if not m_url:
         raise RuntimeError("Нет display_url в ответе генерации картинки: " + img_raw[:500])
@@ -360,7 +372,6 @@ def main():
     up_text = mcp_text(up)
     print("[VPOSTER upload]", up_text[:1000])
 
-    # attachments_json лежит в ответе (структура зависит от обёртки)
     attachments_json = None
     m_att = re.search(r'"attachments"\s*:\s*(\[.*?\])', up_text, flags=re.S)
     if m_att:
