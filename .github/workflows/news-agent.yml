@@ -28,7 +28,7 @@ jobs:
       VIBE_API_TOKEN: ${{ secrets.VIBE_API_TOKEN }}
       VIBE_TEXT_MODEL: '39e/aliceai-llm'
       VIBE_IMAGE_MODEL: 'seedream-5-pro'
-      DRY_RUN: 'true'
+      DRY_RUN: 'false'
       TZ: Europe/Moscow
     
      
