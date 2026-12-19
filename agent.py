@@ -231,7 +231,9 @@ def debug_mcp_tools():
             print(f"[DEBUG] {name} tools: {len(tools)}")
             for t in tools:
                 desc = (t.get("description") or "").replace("\n", " ")[:160]
+                schema = json.dumps(t.get("inputSchema", {}), ensure_ascii=False)[:600]
                 print(f"  - {t.get('name')}: {desc}")
+                print(f"    schema: {schema}")
         except Exception as exc:
             print(f"[DEBUG] {name} error: {exc}", file=sys.stderr)
 
