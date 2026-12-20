@@ -26,7 +26,7 @@ jobs:
       SPA_ACCESS_TOKEN: ${{ secrets.SPA_ACCESS_TOKEN }}
       VIBE_API_TOKEN: ${{ secrets.VIBE_API_TOKEN }}
       VIBE_TEXT_MODEL: '39e/aliceai-llm'
-      VIBE_IMAGE_MODEL: 'seedream-5-pro'
+      VIBE_IMAGE_MODEL: 'gpt-image-2.5-flare'
       DRY_RUN: 'false'
       TZ: Europe/Moscow
 
