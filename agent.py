@@ -49,7 +49,7 @@ STOP_WORDS = {
 }
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/6.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/7.0"
 
 
 def required_env(name):
@@ -209,22 +209,18 @@ def collect_posts(token, known_keys):
 # ---------- Время ----------
 
 def slot_key(dt):
-    """Уникальный ключ слота: YYYY-MM-DD_HH:MM."""
     return f"{dt:%Y-%m-%d}_{dt.hour:02d}:{dt.minute:02d}"
 
 
 def current_slot(now):
-    """Возвращает datetime слота, если now внутри окна ±SLOT_WINDOW_MINUTES от него, иначе None."""
     for hour, minute in SLOTS:
         slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        # Проверяем, что now не раньше слота и не позже слота + окно
         if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
             return slot
     return None
 
 
 def next_publish_time(now):
-    """Ближайший слот в будущем (строго > now)."""
     for hour, minute in SLOTS:
         slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if slot > now:
@@ -236,7 +232,6 @@ def next_publish_time(now):
 # ---------- Vibe ----------
 
 def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
-    """Синхронная генерация текста: ответ приходит сразу в generate_content."""
     args = {
         "type": "text",
         "model": model,
@@ -269,7 +264,6 @@ def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
 
 
 def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
-    """Асинхронная генерация картинки: generate_content → get_generation_status → display_url."""
     args = {
         "type": "image",
         "model": model,
@@ -322,7 +316,8 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "true").lower() in {"1", "true", "yes"}
 
     text_model = os.environ.get("VIBE_TEXT_MODEL", "39e/aliceai-llm").strip()
-    image_model = os.environ.get("VIBE_IMAGE_MODEL", "seedream-5-pro").strip()
+    image_model = os.environ.get("VIBE_IMAGE_MODEL", "gpt-image-2.5-flare").strip()
+    image_ref_url = os.environ.get("VIBE_IMAGE_REF_URL", "").strip()
 
     now = datetime.now(MOSCOW)
     slot = current_slot(now)
@@ -351,10 +346,17 @@ def main():
         "Ты — редактор новостей Выборга. Ниже список постов из местных пабликов.\n"
         "Выбери ОДИН самый важный и интересный пост (не реклама, не спам).\n"
         "Перепиши его в нейтральном новостном стиле на русском, 2–3 предложения, без эмодзи.\n"
-        "Придумай короткий промпт на английском для генерации иллюстрации к этой новости.\n\n"
+        "Разбей текст на 2–3 абзаца, каждый абзац — 1–2 предложения. "
+        "Разделяй абзацы пустой строкой (\\n\\n). Не используй маркированные списки.\n"
+        "Придумай короткий промпт на английском для генерации иллюстрации к этой новости.\n"
+        "В промпте для картинки обязательно укажи: 'No text, no letters, no numbers, no words, "
+        "no signs, no logos, no watermarks, no captions, no labels anywhere in the image. "
+        "Pure illustration only.' Если на иллюстрации есть люди, укажи: "
+        "'people of Slavic appearance, Eastern European features, light skin, natural look'.\n\n"
         f"Посты:\n{numbered}\n\n"
         "Верни строго JSON без markdown: "
-        '{"selected_index": <int>, "rewritten_text": "<текст>", "image_prompt": "<prompt>"}'
+        '{"selected_index": <int>, "rewritten_text": "<текст с абзацами через \\n\\n>", '
+        '"image_prompt": "<prompt>"}'
     )
     text_raw = vibe_generate_text(vibe_url, vibe_token, text_model, prompt, max_tokens=1024)
 
@@ -377,9 +379,17 @@ def main():
         return
 
     # 2) Генерация картинки
+    image_params = {
+        "quality": "basic",
+        "aspect_ratio": "16:9",
+        "output_format": "png",
+    }
+    if image_ref_url:
+        image_params["image_input"] = [image_ref_url]
+
     img_raw = vibe_generate_image(
         vibe_url, vibe_token, image_model, image_prompt,
-        params={"quality": "basic", "aspect_ratio": "16:9", "output_format": "png"},
+        params=image_params,
         poll_timeout=300,
     )
     m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
@@ -402,7 +412,7 @@ def main():
     if m_att:
         attachments_json = json.loads(m_att.group(1))
 
-    # 4) Создание отложенного поста на ближайший слот (в будущем)
+    # 4) Создание отложенного поста на ближайший слот
     publish_at = next_publish_time(datetime.now(MOSCOW))
     create_args = {
         "id_group": group_id,
