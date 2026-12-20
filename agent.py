@@ -23,6 +23,9 @@ SOURCES = [
 
 MAX_AGE_HOURS = 48
 
+SLOTS = ((7, 13), (9, 37), (11, 24), (15, 38), (19, 47))
+SLOT_WINDOW_MINUTES = 15
+
 STOP_WORDS = {
     "реклама", "erid", "инн", "промокод", "партнёр", "партнер",
     "партнёрская", "партнёрская программа", "партнерская",
@@ -46,7 +49,7 @@ STOP_WORDS = {
 }
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/5.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/6.0"
 
 
 def required_env(name):
@@ -205,19 +208,34 @@ def collect_posts(token, known_keys):
 
 # ---------- Время ----------
 
+def slot_key(dt):
+    """Уникальный ключ слота: YYYY-MM-DD_HH:MM."""
+    return f"{dt:%Y-%m-%d}_{dt.hour:02d}:{dt.minute:02d}"
+
+
+def current_slot(now):
+    """Возвращает datetime слота, если now внутри окна ±SLOT_WINDOW_MINUTES от него, иначе None."""
+    for hour, minute in SLOTS:
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        # Проверяем, что now не раньше слота и не позже слота + окно
+        if slot <= now <= slot + timedelta(minutes=SLOT_WINDOW_MINUTES):
+            return slot
+    return None
+
+
 def next_publish_time(now):
-    slots = ((7, 13), (9, 37), (11, 24), (15, 38), (19, 47))
-    for hour, minute in slots:
+    """Ближайший слот в будущем (строго > now)."""
+    for hour, minute in SLOTS:
         slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if slot > now:
             return slot
     tomorrow = now + timedelta(days=1)
-    return tomorrow.replace(hour=7, minute=13, second=0, microsecond=0)
+    return tomorrow.replace(hour=SLOTS[0][0], minute=SLOTS[0][1], second=0, microsecond=0)
 
 
 # ---------- Vibe ----------
 
-def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024, poll_timeout=180):
+def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
     """Синхронная генерация текста: ответ приходит сразу в generate_content."""
     args = {
         "type": "text",
@@ -236,14 +254,11 @@ def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024, pol
     gen_text = mcp_text(gen)
     print(f"[VIBE generate_content text] {gen_text[:500]}")
 
-    # Пытаемся распарсить JSON-ответ
     try:
         data = json.loads(gen_text)
-        # Ищем текст в разных возможных полях
         for key in ("text", "content", "result", "output"):
             if isinstance(data.get(key), str):
                 return data[key]
-        # Если вложено в data
         if isinstance(data.get("data"), dict):
             for key in ("text", "content", "result", "output"):
                 if isinstance(data["data"].get(key), str):
@@ -309,7 +324,17 @@ def main():
     text_model = os.environ.get("VIBE_TEXT_MODEL", "39e/aliceai-llm").strip()
     image_model = os.environ.get("VIBE_IMAGE_MODEL", "seedream-5-pro").strip()
 
+    now = datetime.now(MOSCOW)
+    slot = current_slot(now)
+    if not slot:
+        print(f"Не слот публикации ({now:%H:%M}). Выходим.")
+        return
+
     state = load_state()
+    if state.get("last_slot") == slot_key(slot):
+        print(f"Слот {slot_key(slot)} уже отработан. Выходим.")
+        return
+
     known_keys = set(state["seen"])
     posts, errors = collect_posts(vk_token, known_keys)
     if not posts:
@@ -377,7 +402,7 @@ def main():
     if m_att:
         attachments_json = json.loads(m_att.group(1))
 
-    # 4) Создание отложенного поста
+    # 4) Создание отложенного поста на ближайший слот (в будущем)
     publish_at = next_publish_time(datetime.now(MOSCOW))
     create_args = {
         "id_group": group_id,
@@ -394,6 +419,7 @@ def main():
     print("[VPOSTER create]", mcp_text(create)[:1000])
 
     state["seen"] = (state["seen"] + [selected_post["key"]])[-5000:]
+    state["last_slot"] = slot_key(slot)
     save_state(state)
 
 
