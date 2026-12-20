@@ -206,13 +206,13 @@ def collect_posts(token, known_keys):
 # ---------- Время ----------
 
 def next_publish_time(now):
-    slots = (7, 10, 13, 16, 19)
-    for hour in slots:
-        slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    slots = ((7, 13), (9, 37), (11, 24), (15, 38), (19, 47))
+    for hour, minute in slots:
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if slot > now:
             return slot
     tomorrow = now + timedelta(days=1)
-    return tomorrow.replace(hour=7, minute=0, second=0, microsecond=0)
+    return tomorrow.replace(hour=7, minute=13, second=0, microsecond=0)
 
 
 # ---------- Vibe ----------
