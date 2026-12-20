@@ -2,12 +2,7 @@ name: Vyborg news queue
 
 on:
   schedule:
-    # 07:13, 09:37, 11:24, 15:38, 19:47 по Москве (UTC+3)
-    - cron: '13 4 * * *'
-    - cron: '37 6 * * *'
-    - cron: '24 8 * * *'
-    - cron: '38 12 * * *'
-    - cron: '47 16 * * *'
+    - cron: '0 * * * *'   # каждый час; скрипт сам решает, пора ли публиковать
   workflow_dispatch:
 
 permissions:
@@ -34,8 +29,7 @@ jobs:
       VIBE_IMAGE_MODEL: 'seedream-5-pro'
       DRY_RUN: 'false'
       TZ: Europe/Moscow
-    
-     
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
