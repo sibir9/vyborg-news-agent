@@ -278,7 +278,15 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
     }, timeout=60)
     print(f"[VIBE estimate image] {mcp_text(est)[:500]}")
 
-    gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=60)
+    for attempt in range(2):
+        try:
+            gen = mcp_call(vibe_url, vibe_token, "generate_content", args, timeout=90)
+            break
+        except requests.exceptions.ReadTimeout:
+            print(f"[VIBE generate_content image] timeout, попытка {attempt + 1}/2")
+            if attempt == 1:
+                raise
+            time.sleep(10)
     gen_text = mcp_text(gen)
     print(f"[VIBE generate_content image] {gen_text[:500]}")
 
@@ -295,7 +303,17 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
 
     deadline = time.time() + poll_timeout
     while time.time() < deadline:
-        status = mcp_call(vibe_url, vibe_token, "get_generation_status", {"id": gen_id}, timeout=60)
+        try:
+            status = mcp_call(vibe_url, vibe_token, "get_generation_status", {"id": gen_id}, timeout=90)
+        except requests.exceptions.ReadTimeout:
+            print(f"[VIBE status {gen_id}] timeout, повтор через 12 сек")
+            time.sleep(12)
+            continue
+        except Exception as exc:
+            print(f"[VIBE status {gen_id}] ошибка: {exc}", file=sys.stderr)
+            time.sleep(12)
+            continue
+
         status_text = mcp_text(status)
         print(f"[VIBE status {gen_id}] {status_text[:400]}")
         if '"status"' in status_text and '"processing"' not in status_text and '"queued"' not in status_text:
