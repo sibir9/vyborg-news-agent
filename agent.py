@@ -23,7 +23,7 @@ SOURCES = [
 
 MAX_AGE_HOURS = 48
 
-SLOTS = ((7, 0), (9, 0), (11, 0), (14, 0), (19, 0))
+SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
 
 STOP_WORDS = {
