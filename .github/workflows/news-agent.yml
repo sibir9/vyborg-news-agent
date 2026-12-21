@@ -1,8 +1,6 @@
 name: Vyborg news queue
 
 on:
-  schedule:
-    - cron: '0 * * * *'   # каждый час; скрипт сам решает, пора ли публиковать
   workflow_dispatch:
 
 permissions:
