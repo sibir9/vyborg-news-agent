@@ -48,6 +48,49 @@ STOP_WORDS = {
     "подробности в", "подробнее в", "пишите в", "пиши в",
 }
 
+# ---------- Запрет генерации картинки для чувствительных тем ----------
+
+NO_IMAGE_WORDS = {
+    "дтп", "авария", "аварии", "аварий", "столкновение", "наезд",
+    "пострадал", "пострадали", "пострадавших", "погиб", "погибли",
+    "погибших", "травм", "травмы", "скорая", "госавтоинспекция", "гибдд",
+    "пожар", "возгорание", "взрыв", "чп", "происшествие",
+    "убийство", "нападение", "ограбление", "кража", "мошенник",
+    "розыск", "пропал", "пропала", "пропали",
+    "суд", "приговор", "осудил", "уголовное",
+}
+
+LOCATION_RE = re.compile(
+    r"(?<!\w)(?:ул\.?|улица|улице|улицу|улицы|"
+    r"пер\.?|переулок|переулке|переулка|"
+    r"пл\.?|площадь|площади|площадью|"
+    r"пр-т|пр\.?|проспект|проспекте|проспекта|"
+    r"ш\.?|шоссе|"
+    r"наб\.?|набережная|набережной|"
+    r"бул\.?|бульвар|бульваре|"
+    r"проезд|тупик|аллея|аллее|"
+    r"д\.\s*\d+|дом\s+\d+|корп\.?\s*\d+|к\.\s*\d+)"
+    r"(?!\w)",
+    flags=re.IGNORECASE,
+)
+
+NAME_RE = re.compile(
+    r"(?<![.!?]\s)(?<!\w)[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё]{2,})?"
+)
+
+NAME_ALLOWLIST = {
+    "Выборг", "Выборгский", "Ленинградский", "Санкт-Петербург",
+    "Петербург", "Россия", "Российская", "Федерация",
+    "День", "Новый", "Год", "Великая", "Отечественная",
+    "Красная", "Площадь", "Улица", "Проспект", "Набережная",
+}
+
+STYLE_SUFFIX = (
+    " Photorealistic photograph, natural lighting, documentary style, realistic, high detail. "
+    "No cartoon, no illustration, no drawing, no painting, no 3D render, no anime. "
+    "No text, no letters, no numbers, no logos, no watermarks."
+)
+
 session = requests.Session()
 session.headers["User-Agent"] = "VyborgNewsAgent/7.0"
 
@@ -57,6 +100,28 @@ def required_env(name):
     if not value:
         raise RuntimeError(f"Не задана переменная окружения {name}")
     return value
+
+
+def should_skip_image(text):
+    lowered = text.lower()
+
+    for word in NO_IMAGE_WORDS:
+        if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lowered):
+            return True, f"тема: {word}"
+
+    m = LOCATION_RE.search(text)
+    if m:
+        return True, f"локация: {m.group(0)}"
+
+    for m in NAME_RE.finditer(text):
+        phrase = m.group(0)
+        words = phrase.split()
+        if any(w in NAME_ALLOWLIST for w in words):
+            continue
+        if all(len(w) >= 3 for w in words):
+            return True, f"имя: {phrase}"
+
+    return False, ""
 
 
 # ---------- MCP ----------
@@ -389,54 +454,60 @@ def main():
     selected_post = posts[selected_idx]
     message = data["rewritten_text"].strip()
     image_prompt = data["image_prompt"].strip()
-    STYLE_SUFFIX = (
-    " Photorealistic photograph, natural lighting, documentary style, realistic, high detail. "
-    "No cartoon, no illustration, no drawing, no painting, no 3D render, no anime. "
-    "No text, no letters, no numbers, no logos, no watermarks."
-    )
-    image_prompt = image_prompt + STYLE_SUFFIX
 
     print(f"Выбрана новость: {selected_post['key']}")
     print(f"Текст:\n{message}")
-    print(f"Промпт картинки: {image_prompt}")
+
+    skip_image, skip_reason = should_skip_image(message)
+    if skip_image:
+        print(f"Картинка не генерируется: {skip_reason}")
+        image_prompt = ""
+    else:
+        image_prompt = image_prompt + STYLE_SUFFIX
+        print(f"Промпт картинки: {image_prompt}")
 
     if dry_run:
         print("\nDRY_RUN=true — генерация картинки и публикация не выполняются.")
         return
 
-    # 2) Генерация картинки
-    image_params = {
-        "quality": "high",
-        "aspect_ratio": "16:9",
-        "output_format": "png",
-    }
-    if image_ref_url:
-        image_params["image_input"] = [image_ref_url]
+    # 2) Генерация картинки (только если разрешено)
+    image_url = None
+    if image_prompt:
+        image_params = {
+            "quality": "high",
+            "aspect_ratio": "16:9",
+            "output_format": "png",
+        }
+        if image_ref_url:
+            image_params["image_input"] = [image_ref_url]
 
-    img_raw = vibe_generate_image(
-        vibe_url, vibe_token, image_model, image_prompt,
-        params=image_params,
-        poll_timeout=300,
-    )
-    m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
-    if not m_url:
-        raise RuntimeError("Нет display_url в ответе генерации картинки: " + img_raw[:500])
-    image_url = m_url.group(1)
-    print(f"Картинка: {image_url}")
+        img_raw = vibe_generate_image(
+            vibe_url, vibe_token, image_model, image_prompt,
+            params=image_params,
+            poll_timeout=300,
+        )
+        m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
+        if not m_url:
+            raise RuntimeError("Нет display_url в ответе генерации картинки: " + img_raw[:500])
+        image_url = m_url.group(1)
+        print(f"Картинка: {image_url}")
+    else:
+        print("Публикуем без картинки.")
 
     # 3) Загрузка картинки в Vposter
-    up = mcp_call(vposter_url, vposter_token, "uploads_upload_file_by_url", {
-        "file_url": image_url,
-        "id_group": group_id,
-        "type": "image",
-    }, timeout=180)
-    up_text = mcp_text(up)
-    print("[VPOSTER upload]", up_text[:1000])
-
     attachments_json = None
-    m_att = re.search(r'"attach(?:e)?ments"\s*:\s*(\[.*?\])', up_text, flags=re.S)
-    if m_att:
-        attachments_json = json.loads(m_att.group(1))
+    if image_url:
+        up = mcp_call(vposter_url, vposter_token, "uploads_upload_file_by_url", {
+            "file_url": image_url,
+            "id_group": group_id,
+            "type": "image",
+        }, timeout=180)
+        up_text = mcp_text(up)
+        print("[VPOSTER upload]", up_text[:1000])
+
+        m_att = re.search(r'"attach(?:e)?ments"\s*:\s*(\[.*?\])', up_text, flags=re.S)
+        if m_att:
+            attachments_json = json.loads(m_att.group(1))
 
     # 4) Создание отложенного поста на ближайший слот
     publish_at = next_publish_time(datetime.now(MOSCOW))
