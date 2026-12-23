@@ -366,10 +366,12 @@ def main():
         "Перепиши его в нейтральном новостном стиле на русском, 2–3 предложения, без эмодзи.\n"
         "Разбей текст на 2–3 абзаца, каждый абзац — 1–2 предложения. "
         "Разделяй абзацы пустой строкой (\\n\\n). Не используй маркированные списки.\n"
-        "Придумай короткий промпт на английском для генерации иллюстрации к этой новости.\n"
+        "Придумай короткий промпт на английском для фотореалистичной иллюстрации к этой новости.\n"
+        "Стиль: photorealistic photograph, natural lighting, documentary style, high detail, realistic colors. "
+        "NO cartoon, NO illustration, NO painting, NO 3D render, NO anime, NO drawing. "
         "В промпте для картинки обязательно укажи: 'No text, no letters, no numbers, no words, "
         "no signs, no logos, no watermarks, no captions, no labels anywhere in the image. "
-        "Pure illustration only.' Если на иллюстрации есть люди, укажи: "
+        "Photorealistic only.' Если на иллюстрации есть люди, укажи: "
         "'people of Slavic appearance, Eastern European features, light skin, natural look'.\n\n"
         f"Посты:\n{numbered}\n\n"
         "Верни строго JSON без markdown: "
@@ -387,6 +389,12 @@ def main():
     selected_post = posts[selected_idx]
     message = data["rewritten_text"].strip()
     image_prompt = data["image_prompt"].strip()
+    STYLE_SUFFIX = (
+    " Photorealistic photograph, natural lighting, documentary style, realistic, high detail. "
+    "No cartoon, no illustration, no drawing, no painting, no 3D render, no anime. "
+    "No text, no letters, no numbers, no logos, no watermarks."
+    )
+    image_prompt = image_prompt + STYLE_SUFFIX
 
     print(f"Выбрана новость: {selected_post['key']}")
     print(f"Текст:\n{message}")
@@ -398,7 +406,7 @@ def main():
 
     # 2) Генерация картинки
     image_params = {
-        "quality": "basic",
+        "quality": "high",
         "aspect_ratio": "16:9",
         "output_format": "png",
     }
