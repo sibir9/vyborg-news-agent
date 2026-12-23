@@ -25,7 +25,7 @@ jobs:
       VIBE_API_TOKEN: ${{ secrets.VIBE_API_TOKEN }}
       VIBE_TEXT_MODEL: '39e/aliceai-llm'
       VIBE_IMAGE_MODEL: 'gpt-image-2.5-flare'
-      VIBE_IMAGE_REF_URL: ${{ secrets.VIBE_IMAGE_REF_URL }}
+      VIBE_IMAGE_REF_URL: ''
       DRY_RUN: 'false'
       TZ: Europe/Moscow
 
