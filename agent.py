@@ -23,7 +23,7 @@ SOURCES = [
 
 MAX_AGE_HOURS = 24
 
-SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (14, 0), (19, 0))
+SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (13, 12), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
 
 STOP_WORDS = {
@@ -92,7 +92,7 @@ STYLE_SUFFIX = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/8.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/8.1"
 
 
 def required_env(name):
@@ -319,6 +319,11 @@ def next_publish_time(now):
 
 # ---------- Vibe ----------
 
+def is_vibe_error(raw):
+    """Проверяет, вернул ли Vibe API ошибку генерации."""
+    return '"status":"error"' in raw or '"status": "error"' in raw
+
+
 def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
     args = {
         "type": "text",
@@ -351,6 +356,32 @@ def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
         return gen_text
 
 
+def vibe_generate_text_retry(vibe_url, vibe_token, model, prompt, max_tokens=1024, attempts=3):
+    """Обёртка с retry для временных ошибок generation_failed."""
+    last_raw = ""
+    for i in range(attempts):
+        try:
+            last_raw = vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=max_tokens)
+        except requests.exceptions.ReadTimeout:
+            print(f"[VIBE text retry {i+1}/{attempts}] timeout, пауза 15 сек...")
+            time.sleep(15)
+            continue
+
+        if not is_vibe_error(last_raw):
+            return last_raw
+
+        if "generation_failed" in last_raw:
+            print(f"[VIBE text retry {i+1}/{attempts}] generation_failed, пауза 20 сек...")
+            time.sleep(20)
+            continue
+
+        # content_rejected, insufficient_funds и прочие неретраимые
+        print(f"[VIBE text] неретраибельная ошибка: {last_raw[:200]}")
+        return last_raw
+
+    return last_raw
+
+
 def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_timeout=300):
     args = {
         "type": "image",
@@ -377,6 +408,9 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
             time.sleep(10)
     gen_text = mcp_text(gen)
     print(f"[VIBE generate_content image] {gen_text[:500]}")
+
+    if is_vibe_error(gen_text):
+        raise RuntimeError(f"Vibe API вернул ошибку при генерации картинки: {gen_text[:500]}")
 
     gen_id = None
     m = re.search(r'"generation_id"\s*:\s*(\d+)', gen_text)
@@ -421,7 +455,10 @@ def extract_topic_fingerprint(vibe_url, vibe_token, text_model, message):
         "которые идентифицируют именно этот инфоповод. Не включай общие слова.\n\n"
         f"Текст:\n{message}"
     )
-    raw = vibe_generate_text(vibe_url, vibe_token, text_model, prompt, max_tokens=256)
+    raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=256, attempts=2)
+    if is_vibe_error(raw):
+        print(f"[fingerprint] модель вернула ошибку: {raw[:200]}")
+        return {"title": message[:80], "entities": []}
     m = re.search(r"\{.*\}", raw, flags=re.S)
     if not m:
         return {"title": message[:80], "entities": []}
@@ -509,7 +546,10 @@ def main():
     numbered = "\n\n".join(f"[{i}] {p['text'][:600]}" for i, p in enumerate(posts))
     prompt = (
         "Ты — редактор новостей Выборга. Ниже список постов из местных пабликов.\n"
-        "Выбери ОДИН самый важный и интересный пост (не реклама, не спам).\n"
+        "Выбери ОДИН нейтральный и информативный пост: культура, городская среда, "
+        "транспорт, образование, здравоохранение, события, анонсы.\n"
+        "НЕ выбирай: политику, происшествия, ДТП, пожары, криминал, трагедии, "
+        "рекламу, спам, сборы денег.\n"
         "Перепиши его в нейтральном новостном стиле на русском, 2–3 предложения, без эмодзи.\n"
         "Разбей текст на 2–3 абзаца, каждый абзац — 1–2 предложения. "
         "Разделяй абзацы пустой строкой (\\n\\n). Не используй маркированные списки.\n"
@@ -525,14 +565,38 @@ def main():
         '{"selected_index": <int>, "rewritten_text": "<текст с абзацами через \\n\\n>", '
         '"image_prompt": "<prompt>"}'
     )
-    text_raw = vibe_generate_text(vibe_url, vibe_token, text_model, prompt, max_tokens=1024)
+    text_raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=1024, attempts=3)
+
+    # --- Проверка на ошибку Vibe API ---
+    if is_vibe_error(text_raw):
+        print(f"Vibe API вернул ошибку генерации. Пропускаем слот.")
+        print(f"Ответ: {text_raw[:300]}")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
+    # --- Конец проверки ---
 
     m = re.search(r"\{.*\}", text_raw, flags=re.S)
     if not m:
-        raise RuntimeError("Не удалось найти JSON в ответе LLM: " + text_raw[:500])
+        print(f"Не удалось найти JSON в ответе LLM: {text_raw[:500]}")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
     data = json.loads(m.group(0))
 
+    if "selected_index" not in data or "rewritten_text" not in data:
+        print(f"В ответе LLM нет нужных полей: {text_raw[:300]}")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
+
     selected_idx = int(data["selected_index"])
+    if selected_idx < 0 or selected_idx >= len(posts):
+        print(f"selected_index вне диапазона: {selected_idx}, всего постов: {len(posts)}")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
+
     selected_post = posts[selected_idx]
     message = data["rewritten_text"].strip()
     image_prompt = data["image_prompt"].strip()
@@ -573,16 +637,24 @@ def main():
         if image_ref_url:
             image_params["image_input"] = [image_ref_url]
 
-        img_raw = vibe_generate_image(
-            vibe_url, vibe_token, image_model, image_prompt,
-            params=image_params,
-            poll_timeout=300,
-        )
-        m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
-        if not m_url:
-            raise RuntimeError("Нет display_url в ответе генерации картинки: " + img_raw[:500])
-        image_url = m_url.group(1)
-        print(f"Картинка: {image_url}")
+        try:
+            img_raw = vibe_generate_image(
+                vibe_url, vibe_token, image_model, image_prompt,
+                params=image_params,
+                poll_timeout=300,
+            )
+        except Exception as exc:
+            print(f"Ошибка генерации картинки: {exc}", file=sys.stderr)
+            print("Публикуем без картинки.")
+            img_raw = ""
+
+        if img_raw:
+            m_url = re.search(r'"display_url"\s*:\s*"([^"]+)"', img_raw)
+            if m_url:
+                image_url = m_url.group(1)
+                print(f"Картинка: {image_url}")
+            else:
+                print("Нет display_url в ответе генерации картинки — публикуем без картинки.")
     else:
         print("Публикуем без картинки.")
 
