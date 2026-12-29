@@ -21,7 +21,7 @@ SOURCES = [
     "vyborg_group47", "vyborgint", "vbgregion", "vyborg_interesting", "gazeta.vyborg",
 ]
 
-MAX_AGE_HOURS = 48
+MAX_AGE_HOURS = 24
 
 SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
@@ -92,7 +92,7 @@ STYLE_SUFFIX = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/7.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/8.0"
 
 
 def required_env(name):
@@ -184,10 +184,12 @@ def mcp_text(result):
 def load_state():
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"seen": []}
+        return {"seen": [], "topics": []}
     data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     if not isinstance(data.get("seen"), list):
         raise RuntimeError("Некорректный формат data/seen.json")
+    if "topics" not in data or not isinstance(data["topics"], list):
+        data["topics"] = []
     return data
 
 
@@ -269,6 +271,27 @@ def collect_posts(token, known_keys):
 
     collected.sort(key=lambda post: post["created"], reverse=True)
     return collected, errors
+
+
+def cluster_posts(posts, threshold=0.35):
+    """Грубая кластеризация по пересечению слов (Jaccard)."""
+    clusters = []
+    for post in posts:
+        words = set(re.findall(r"[а-яёa-z]{4,}", post["text"].lower()))
+        placed = False
+        for cluster in clusters:
+            c_words = cluster["words"]
+            if not words or not c_words:
+                continue
+            jaccard = len(words & c_words) / len(words | c_words)
+            if jaccard >= threshold:
+                cluster["posts"].append(post)
+                cluster["words"] |= words
+                placed = True
+                break
+        if not placed:
+            clusters.append({"words": words, "posts": [post]})
+    return [c["posts"][0] for c in clusters]
 
 
 # ---------- Время ----------
@@ -387,6 +410,62 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
     raise RuntimeError(f"Генерация {gen_id} не завершилась за {poll_timeout} сек")
 
 
+# ---------- Дедупликация инфоповодов ----------
+
+def extract_topic_fingerprint(vibe_url, vibe_token, text_model, message):
+    prompt = (
+        "Ты — редактор. Дан новостной текст. Верни строго JSON без markdown:\n"
+        '{"title": "<краткое название инфоповода, 5-10 слов>", '
+        '"entities": ["<сущность1>", "<сущность2>", "..."]}\n'
+        "Сущности — имена собственные, названия мест, организаций, событий, "
+        "которые идентифицируют именно этот инфоповод. Не включай общие слова.\n\n"
+        f"Текст:\n{message}"
+    )
+    raw = vibe_generate_text(vibe_url, vibe_token, text_model, prompt, max_tokens=256)
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    if not m:
+        return {"title": message[:80], "entities": []}
+    try:
+        data = json.loads(m.group(0))
+        return {
+            "title": str(data.get("title", ""))[:120],
+            "entities": [str(e) for e in data.get("entities", []) if e][:10],
+        }
+    except json.JSONDecodeError:
+        return {"title": message[:80], "entities": []}
+
+
+def is_topic_duplicate(new_title, new_entities, topics, lookback_days=14):
+    cutoff = datetime.now(MOSCOW) - timedelta(days=lookback_days)
+    new_entities_lower = {e.lower() for e in new_entities}
+    new_title_lower = new_title.lower()
+
+    for t in topics:
+        try:
+            t_date = datetime.strptime(t.get("date", ""), "%Y-%m-%d").replace(tzinfo=MOSCOW)
+        except ValueError:
+            continue
+        if t_date < cutoff:
+            continue
+
+        old_entities_lower = {e.lower() for e in t.get("entities", [])}
+        if old_entities_lower and new_entities_lower:
+            overlap = new_entities_lower & old_entities_lower
+            if len(overlap) >= 2 or (len(overlap) / max(1, len(new_entities_lower)) >= 0.5):
+                print(f"Дубль темы: пересечение {overlap} с '{t.get('title')}'")
+                return True
+
+        old_words = set(re.findall(r"[а-яёa-z]{4,}", t.get("title", "").lower()))
+        new_words = set(re.findall(r"[а-яёa-z]{4,}", new_title_lower))
+        if old_words and new_words:
+            jaccard = len(old_words & new_words) / len(old_words | new_words)
+            if jaccard >= 0.6:
+                print(f"Дубль темы по названию (Jaccard={jaccard:.2f}): '{t.get('title')}'")
+                return True
+
+    return False
+
+
 # ---------- Основной сценарий ----------
 
 def main():
@@ -423,6 +502,9 @@ def main():
 
     print(f"Найдено постов-кандидатов: {len(posts)}")
 
+    posts = cluster_posts(posts)
+    print(f"После кластеризации: {len(posts)} уникальных инфоповодов")
+
     # 1) Выбор и переписывание текста
     numbered = "\n\n".join(f"[{i}] {p['text'][:600]}" for i, p in enumerate(posts))
     prompt = (
@@ -457,6 +539,16 @@ def main():
 
     print(f"Выбрана новость: {selected_post['key']}")
     print(f"Текст:\n{message}")
+
+    # --- проверка на дубль инфоповода ---
+    fingerprint = extract_topic_fingerprint(vibe_url, vibe_token, text_model, message)
+    print(f"Отпечаток темы: {fingerprint}")
+
+    if is_topic_duplicate(fingerprint["title"], fingerprint["entities"], state.get("topics", [])):
+        print("Инфоповод уже публиковался за последние 14 дней — пропускаем слот.")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
 
     skip_image, skip_reason = should_skip_image(message)
     if skip_image:
@@ -526,6 +618,14 @@ def main():
     print("[VPOSTER create]", mcp_text(create)[:1000])
 
     state["seen"] = (state["seen"] + [selected_post["key"]])[-5000:]
+    state.setdefault("topics", []).append({
+        "date": datetime.now(MOSCOW).strftime("%Y-%m-%d"),
+        "slot": slot_key(slot),
+        "title": fingerprint["title"],
+        "entities": fingerprint["entities"],
+        "key": selected_post["key"],
+    })
+    state["topics"] = state["topics"][-200:]
     state["last_slot"] = slot_key(slot)
     save_state(state)
 
