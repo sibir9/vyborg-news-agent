@@ -24,7 +24,7 @@ SOURCES = [
 MAX_AGE_HOURS = 24
 MAX_CANDIDATES = 10
 
-SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (13, 30), (14, 0), (19, 0))
+SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
 
 STOP_WORDS = {
@@ -100,7 +100,7 @@ STYLE_SUFFIX = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/9.1"
+session.headers["User-Agent"] = "VyborgNewsAgent/9.2"
 
 
 def required_env(name):
@@ -595,6 +595,47 @@ def generate_image_prompt(vibe_url, vibe_token, text_model, message):
     return prompt_en, raw
 
 
+# ---------- Создание поста с обходом занятых слотов ----------
+
+def create_post_with_fallback(vposter_url, vposter_token, group_id, message, attachments_json=None, max_attempts=5):
+    """Пробует создать пост на ближайшие слоты, пропуская занятые (409)."""
+    now = datetime.now(MOSCOW)
+    tried = set()
+    for _ in range(max_attempts):
+        publish_at = next_publish_time(now)
+        slot_str = publish_at.strftime("%Y-%m-%d %H:%M")
+        if slot_str in tried:
+            break
+        tried.add(slot_str)
+
+        create_args = {
+            "id_group": group_id,
+            "type_social": "vk",
+            "post_day": "oneraz",
+            "date_post": slot_str,
+            "name_autopost": "Новости Выборга — ИИ",
+            "message": message,
+        }
+        if attachments_json:
+            create_args["attachments_json"] = attachments_json
+
+        try:
+            create = mcp_call(vposter_url, vposter_token, "posts_create", create_args, timeout=60)
+            create_text = mcp_text(create)
+            print(f"[VPOSTER create] {create_text[:1000]}")
+            if '"error"' in create_text and "409" in create_text:
+                print(f"Слот {slot_str} занят (409), пробуем следующий...")
+                now = publish_at
+                continue
+            return create_text
+        except Exception as exc:
+            print(f"[VPOSTER create] ошибка на слоте {slot_str}: {exc}", file=sys.stderr)
+            now = publish_at
+            continue
+
+    raise RuntimeError("Не удалось создать пост ни на один из ближайших слотов")
+
+
 # ---------- Основной сценарий ----------
 
 def main():
@@ -740,21 +781,10 @@ def main():
         if m_att:
             attachments_json = json.loads(m_att.group(1))
 
-    # 6) Создание отложенного поста на ближайший слот
-    publish_at = next_publish_time(datetime.now(MOSCOW))
-    create_args = {
-        "id_group": group_id,
-        "type_social": "vk",
-        "post_day": "oneraz",
-        "date_post": publish_at.strftime("%Y-%m-%d %H:%M"),
-        "name_autopost": "Новости Выборга — ИИ",
-        "message": message,
-    }
-    if attachments_json:
-        create_args["attachments_json"] = attachments_json
-
-    create = mcp_call(vposter_url, vposter_token, "posts_create", create_args, timeout=60)
-    print("[VPOSTER create]", mcp_text(create)[:1000])
+    # 6) Создание отложенного поста на ближайший свободный слот
+    create_text = create_post_with_fallback(
+        vposter_url, vposter_token, group_id, message, attachments_json
+    )
 
     state["seen"] = (state["seen"] + [selected_post["key"]])[-5000:]
     state.setdefault("topics", []).append({
