@@ -134,7 +134,10 @@ def should_skip_image(text):
 
 def is_sensitive(text):
     lowered = text.lower()
-    return any(w in lowered for w in SENSITIVE_WORDS)
+    for w in SENSITIVE_WORDS:
+        if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", lowered):
+            return True
+    return False
 
 
 # ---------- MCP ----------
@@ -236,6 +239,8 @@ def clean_text(text):
 
 
 def is_spam(text):
+    if "?" in text:
+        return True
     lowered = text.lower()
     for word in STOP_WORDS:
         if len(word) <= 3 or any(ch in word for ch in "?@.:"):
