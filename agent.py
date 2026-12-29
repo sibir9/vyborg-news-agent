@@ -22,8 +22,9 @@ SOURCES = [
 ]
 
 MAX_AGE_HOURS = 24
+MAX_CANDIDATES = 10
 
-SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (13, 12), (14, 0), (19, 0))
+SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
 
 STOP_WORDS = {
@@ -48,7 +49,14 @@ STOP_WORDS = {
     "подробности в", "подробнее в", "пишите в", "пиши в",
 }
 
-# ---------- Запрет генерации картинки для чувствительных тем ----------
+# ---------- Чувствительные темы: не идут в LLM и не получают картинку ----------
+
+SENSITIVE_WORDS = {
+    "политик", "выбор", "митинг", "протест", "война", "сво", "украин",
+    "дтп", "авария", "погиб", "убийств", "пожар", "взрыв", "теракт",
+    "суд", "приговор", "уголовн", "розыск", "мошенник",
+    "криминал", "ограблен", "нападен", "труп", "конфликт",
+}
 
 NO_IMAGE_WORDS = {
     "дтп", "авария", "аварии", "аварий", "столкновение", "наезд",
@@ -92,7 +100,7 @@ STYLE_SUFFIX = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/8.1"
+session.headers["User-Agent"] = "VyborgNewsAgent/9.0"
 
 
 def required_env(name):
@@ -122,6 +130,11 @@ def should_skip_image(text):
             return True, f"имя: {phrase}"
 
     return False, ""
+
+
+def is_sensitive(text):
+    lowered = text.lower()
+    return any(w in lowered for w in SENSITIVE_WORDS)
 
 
 # ---------- MCP ----------
@@ -273,6 +286,16 @@ def collect_posts(token, known_keys):
     return collected, errors
 
 
+def prefilter_sensitive(posts):
+    result = []
+    for p in posts:
+        if is_sensitive(p["text"]):
+            print(f"Prefilter: пропущен чувствительный пост {p['key']}")
+            continue
+        result.append(p)
+    return result
+
+
 def cluster_posts(posts, threshold=0.35):
     """Грубая кластеризация по пересечению слов (Jaccard)."""
     clusters = []
@@ -320,7 +343,6 @@ def next_publish_time(now):
 # ---------- Vibe ----------
 
 def is_vibe_error(raw):
-    """Проверяет, вернул ли Vibe API ошибку генерации."""
     return '"status":"error"' in raw or '"status": "error"' in raw
 
 
@@ -357,7 +379,6 @@ def vibe_generate_text(vibe_url, vibe_token, model, prompt, max_tokens=1024):
 
 
 def vibe_generate_text_retry(vibe_url, vibe_token, model, prompt, max_tokens=1024, attempts=3):
-    """Обёртка с retry для временных ошибок generation_failed."""
     last_raw = ""
     for i in range(attempts):
         try:
@@ -375,7 +396,6 @@ def vibe_generate_text_retry(vibe_url, vibe_token, model, prompt, max_tokens=102
             time.sleep(20)
             continue
 
-        # content_rejected, insufficient_funds и прочие неретраимые
         print(f"[VIBE text] неретраибельная ошибка: {last_raw[:200]}")
         return last_raw
 
@@ -503,6 +523,71 @@ def is_topic_duplicate(new_title, new_entities, topics, lookback_days=14):
     return False
 
 
+# ---------- Выбор и переписывание (разделённые запросы) ----------
+
+def select_post_index(vibe_url, vibe_token, text_model, posts):
+    """Запрос 1: только выбор номера поста."""
+    numbered = "\n".join(f"[{i}] {p['text'][:300]}" for i, p in enumerate(posts))
+    prompt = (
+        "Выбери один нейтральный информативный пост из списка. "
+        "Не выбирай: политику, происшествия, криминал, рекламу, спам.\n\n"
+        f"{numbered}\n\n"
+        "Верни только номер поста (одно число)."
+    )
+    raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=16, attempts=3)
+
+    if is_vibe_error(raw):
+        return None, raw
+
+    m = re.search(r"\b(\d+)\b", raw)
+    if not m:
+        return None, raw
+
+    idx = int(m.group(1))
+    if idx < 0 or idx >= len(posts):
+        return None, raw
+    return idx, raw
+
+
+def rewrite_post(vibe_url, vibe_token, text_model, post_text):
+    """Запрос 2: только переписывание выбранного поста."""
+    prompt = (
+        "Перепиши этот текст в нейтральном новостном стиле на русском, "
+        "2–3 предложения, без эмодзи. Разбей на 2–3 абзаца через пустую строку.\n\n"
+        f"{post_text[:800]}\n\n"
+        "Верни только текст, без пояснений и markdown."
+    )
+    raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=512, attempts=3)
+    if is_vibe_error(raw):
+        return None, raw
+    text = raw.strip().strip('"').strip()
+    if not text:
+        return None, raw
+    return text, raw
+
+
+def generate_image_prompt(vibe_url, vibe_token, text_model, message):
+    """Запрос 3: только промпт для картинки."""
+    prompt = (
+        "Придумай короткий промпт на английском для фотореалистичной иллюстрации к новости. "
+        "Стиль: photorealistic photograph, natural lighting, documentary style, high detail, realistic colors. "
+        "NO cartoon, NO illustration, NO painting, NO 3D render, NO anime, NO drawing. "
+        "Обязательно укажи: 'No text, no letters, no numbers, no words, no signs, no logos, "
+        "no watermarks, no captions, no labels anywhere in the image. Photorealistic only.' "
+        "Если на иллюстрации есть люди, укажи: 'people of Slavic appearance, "
+        "Eastern European features, light skin, natural look'.\n\n"
+        f"Новость:\n{message}\n\n"
+        "Верни только промпт на английском, без пояснений."
+    )
+    raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=256, attempts=3)
+    if is_vibe_error(raw):
+        return None, raw
+    prompt_en = raw.strip().strip('"').strip()
+    if not prompt_en:
+        return None, raw
+    return prompt_en, raw
+
+
 # ---------- Основной сценарий ----------
 
 def main():
@@ -539,69 +624,40 @@ def main():
 
     print(f"Найдено постов-кандидатов: {len(posts)}")
 
+    posts = prefilter_sensitive(posts)
+    print(f"После prefilter: {len(posts)}")
+
+    if not posts:
+        print("После prefilter не осталось постов. Пропускаем слот.")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
+
     posts = cluster_posts(posts)
     print(f"После кластеризации: {len(posts)} уникальных инфоповодов")
 
-    # 1) Выбор и переписывание текста
-    numbered = "\n\n".join(f"[{i}] {p['text'][:600]}" for i, p in enumerate(posts))
-    prompt = (
-        "Ты — редактор новостей Выборга. Ниже список постов из местных пабликов.\n"
-        "Выбери ОДИН нейтральный и информативный пост: культура, городская среда, "
-        "транспорт, образование, здравоохранение, события, анонсы.\n"
-        "НЕ выбирай: политику, происшествия, ДТП, пожары, криминал, трагедии, "
-        "рекламу, спам, сборы денег.\n"
-        "Перепиши его в нейтральном новостном стиле на русском, 2–3 предложения, без эмодзи.\n"
-        "Разбей текст на 2–3 абзаца, каждый абзац — 1–2 предложения. "
-        "Разделяй абзацы пустой строкой (\\n\\n). Не используй маркированные списки.\n"
-        "Придумай короткий промпт на английском для фотореалистичной иллюстрации к этой новости.\n"
-        "Стиль: photorealistic photograph, natural lighting, documentary style, high detail, realistic colors. "
-        "NO cartoon, NO illustration, NO painting, NO 3D render, NO anime, NO drawing. "
-        "В промпте для картинки обязательно укажи: 'No text, no letters, no numbers, no words, "
-        "no signs, no logos, no watermarks, no captions, no labels anywhere in the image. "
-        "Photorealistic only.' Если на иллюстрации есть люди, укажи: "
-        "'people of Slavic appearance, Eastern European features, light skin, natural look'.\n\n"
-        f"Посты:\n{numbered}\n\n"
-        "Верни строго JSON без markdown: "
-        '{"selected_index": <int>, "rewritten_text": "<текст с абзацами через \\n\\n>", '
-        '"image_prompt": "<prompt>"}'
-    )
-    text_raw = vibe_generate_text_retry(vibe_url, vibe_token, text_model, prompt, max_tokens=1024, attempts=3)
+    posts = posts[:MAX_CANDIDATES]
+    print(f"Лимит кандидатов: {len(posts)}")
 
-    # --- Проверка на ошибку Vibe API ---
-    if is_vibe_error(text_raw):
-        print(f"Vibe API вернул ошибку генерации. Пропускаем слот.")
-        print(f"Ответ: {text_raw[:300]}")
-        state["last_slot"] = slot_key(slot)
-        save_state(state)
-        return
-    # --- Конец проверки ---
-
-    m = re.search(r"\{.*\}", text_raw, flags=re.S)
-    if not m:
-        print(f"Не удалось найти JSON в ответе LLM: {text_raw[:500]}")
-        state["last_slot"] = slot_key(slot)
-        save_state(state)
-        return
-    data = json.loads(m.group(0))
-
-    if "selected_index" not in data or "rewritten_text" not in data:
-        print(f"В ответе LLM нет нужных полей: {text_raw[:300]}")
-        state["last_slot"] = slot_key(slot)
-        save_state(state)
-        return
-
-    selected_idx = int(data["selected_index"])
-    if selected_idx < 0 or selected_idx >= len(posts):
-        print(f"selected_index вне диапазона: {selected_idx}, всего постов: {len(posts)}")
+    # 1) Выбор поста (отдельный запрос)
+    selected_idx, raw_select = select_post_index(vibe_url, vibe_token, text_model, posts)
+    if selected_idx is None:
+        print(f"Не удалось выбрать пост. Ответ: {raw_select[:300]}")
         state["last_slot"] = slot_key(slot)
         save_state(state)
         return
 
     selected_post = posts[selected_idx]
-    message = data["rewritten_text"].strip()
-    image_prompt = data["image_prompt"].strip()
-
     print(f"Выбрана новость: {selected_post['key']}")
+
+    # 2) Переписывание (отдельный запрос)
+    message, raw_rewrite = rewrite_post(vibe_url, vibe_token, text_model, selected_post["text"])
+    if not message:
+        print(f"Не удалось переписать текст. Ответ: {raw_rewrite[:300]}")
+        state["last_slot"] = slot_key(slot)
+        save_state(state)
+        return
+
     print(f"Текст:\n{message}")
 
     # --- проверка на дубль инфоповода ---
@@ -614,19 +670,25 @@ def main():
         save_state(state)
         return
 
+    # 3) Промпт для картинки (отдельный запрос)
     skip_image, skip_reason = should_skip_image(message)
+    image_prompt = ""
     if skip_image:
         print(f"Картинка не генерируется: {skip_reason}")
-        image_prompt = ""
     else:
-        image_prompt = image_prompt + STYLE_SUFFIX
-        print(f"Промпт картинки: {image_prompt}")
+        prompt_en, raw_img_prompt = generate_image_prompt(vibe_url, vibe_token, text_model, message)
+        if prompt_en:
+            image_prompt = prompt_en + STYLE_SUFFIX
+            print(f"Промпт картинки: {image_prompt}")
+        else:
+            print(f"Не удалось сгенерировать промпт картинки: {raw_img_prompt[:200]}")
+            print("Публикуем без картинки.")
 
     if dry_run:
         print("\nDRY_RUN=true — генерация картинки и публикация не выполняются.")
         return
 
-    # 2) Генерация картинки (только если разрешено)
+    # 4) Генерация картинки (только если разрешено)
     image_url = None
     if image_prompt:
         image_params = {
@@ -658,7 +720,7 @@ def main():
     else:
         print("Публикуем без картинки.")
 
-    # 3) Загрузка картинки в Vposter
+    # 5) Загрузка картинки в Vposter
     attachments_json = None
     if image_url:
         up = mcp_call(vposter_url, vposter_token, "uploads_upload_file_by_url", {
@@ -673,7 +735,7 @@ def main():
         if m_att:
             attachments_json = json.loads(m_att.group(1))
 
-    # 4) Создание отложенного поста на ближайший слот
+    # 6) Создание отложенного поста на ближайший слот
     publish_at = next_publish_time(datetime.now(MOSCOW))
     create_args = {
         "id_group": group_id,
