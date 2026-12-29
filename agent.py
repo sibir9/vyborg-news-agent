@@ -24,7 +24,7 @@ SOURCES = [
 MAX_AGE_HOURS = 24
 MAX_CANDIDATES = 10
 
-SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0),(13, 21), (14, 0), (19, 0))
+SLOTS = ((7, 0), (9, 0), (11, 0), (12, 0), (13, 0), (13, 30), (14, 0), (19, 0))
 SLOT_WINDOW_MINUTES = 15
 
 STOP_WORDS = {
@@ -100,7 +100,7 @@ STYLE_SUFFIX = (
 )
 
 session = requests.Session()
-session.headers["User-Agent"] = "VyborgNewsAgent/9.0"
+session.headers["User-Agent"] = "VyborgNewsAgent/9.1"
 
 
 def required_env(name):
@@ -466,6 +466,21 @@ def vibe_generate_image(vibe_url, vibe_token, model, prompt, params=None, poll_t
 
 # ---------- Дедупликация инфоповодов ----------
 
+def parse_json_block(raw):
+    """Извлекает JSON из ответа модели, снимая markdown-обёртки."""
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    m = re.search(r"\{.*\}", cleaned, flags=re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+
+
 def extract_topic_fingerprint(vibe_url, vibe_token, text_model, message):
     prompt = (
         "Ты — редактор. Дан новостной текст. Верни строго JSON без markdown:\n"
@@ -479,17 +494,13 @@ def extract_topic_fingerprint(vibe_url, vibe_token, text_model, message):
     if is_vibe_error(raw):
         print(f"[fingerprint] модель вернула ошибку: {raw[:200]}")
         return {"title": message[:80], "entities": []}
-    m = re.search(r"\{.*\}", raw, flags=re.S)
-    if not m:
+    data = parse_json_block(raw)
+    if not isinstance(data, dict):
         return {"title": message[:80], "entities": []}
-    try:
-        data = json.loads(m.group(0))
-        return {
-            "title": str(data.get("title", ""))[:120],
-            "entities": [str(e) for e in data.get("entities", []) if e][:10],
-        }
-    except json.JSONDecodeError:
-        return {"title": message[:80], "entities": []}
+    return {
+        "title": str(data.get("title", ""))[:120],
+        "entities": [str(e) for e in data.get("entities", []) if e][:10],
+    }
 
 
 def is_topic_duplicate(new_title, new_entities, topics, lookback_days=14):
@@ -567,15 +578,11 @@ def rewrite_post(vibe_url, vibe_token, text_model, post_text):
 
 
 def generate_image_prompt(vibe_url, vibe_token, text_model, message):
-    """Запрос 3: только промпт для картинки."""
+    """Запрос 3: только сюжет для картинки, без стилевых требований."""
     prompt = (
         "Придумай короткий промпт на английском для фотореалистичной иллюстрации к новости. "
-        "Стиль: photorealistic photograph, natural lighting, documentary style, high detail, realistic colors. "
-        "NO cartoon, NO illustration, NO painting, NO 3D render, NO anime, NO drawing. "
-        "Обязательно укажи: 'No text, no letters, no numbers, no words, no signs, no logos, "
-        "no watermarks, no captions, no labels anywhere in the image. Photorealistic only.' "
-        "Если на иллюстрации есть люди, укажи: 'people of Slavic appearance, "
-        "Eastern European features, light skin, natural look'.\n\n"
+        "Опиши сюжет: что на картинке, кто, где, какое время суток. "
+        "Не добавляй стилевых требований — они будут добавлены отдельно.\n\n"
         f"Новость:\n{message}\n\n"
         "Верни только промпт на английском, без пояснений."
     )
@@ -692,9 +699,7 @@ def main():
     image_url = None
     if image_prompt:
         image_params = {
-            "quality": "high",
             "aspect_ratio": "16:9",
-            "output_format": "png",
         }
         if image_ref_url:
             image_params["image_input"] = [image_ref_url]
