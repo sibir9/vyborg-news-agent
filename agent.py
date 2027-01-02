@@ -17,8 +17,7 @@ MOSCOW = ZoneInfo("Europe/Moscow")
 STATE_PATH = Path("data/seen.json")
 
 SOURCES = [
-    "vyborgtv", "vyborgvk", "vvgazeta", "vyborgspb", "vyborgmuseum",
-    "vyborg_group47", "vyborgint", "my_city_viborg", "vyborg_interesting", "-219877253", "vsem.besplatno", "viborg_i_rayon", "viiborg", "gazeta.vyborg",
+    "vyborgtv", "vyborgvk", "vvgazeta", "vyborgspb", "vyborgmuseum", "vyborgint", "my_city_viborg", "vyborg_interesting", "-219877253", "vsem.besplatno", "viborg_i_rayon", "viiborg", "gazeta.vyborg",
 ]
 
 MAX_AGE_HOURS = 24
